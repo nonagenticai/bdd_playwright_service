@@ -159,6 +159,30 @@ def test_heading_text_survives_nested_inline_tags() -> None:
     assert any(e["tag"] == "a" and e["label"] == "home" for e in out["interactive_elements"])
 
 
+def test_heading_does_not_invent_a_space_before_trailing_punctuation() -> None:
+    # The care-bus proof's recorded known defect: joining `</em>` and `.` with an inserted
+    # space gave a generated getByRole the name "… proves it ." that the DOM never has.
+    html = "<h1>AI that finishes the work — <em>and proves it</em>.</h1>"
+    assert extract_structure(html)["headings"] == ["AI that finishes the work — and proves it."]
+
+
+def test_adjacent_inline_nodes_without_source_space_stay_joined() -> None:
+    # No whitespace in the source means no whitespace in the accessible name.
+    html = '<a href="/x"><span>Save</span><span>now</span></a>'
+    el = next(e for e in extract_structure(html)["interactive_elements"] if e["tag"] == "a")
+    assert el["label"] == "Savenow"
+
+
+def test_multiline_heading_whitespace_collapses_to_single_spaces() -> None:
+    html = '<h1>Welcome\n  <a href="/x">home</a>\n  today</h1>'
+    assert extract_structure(html)["headings"] == ["Welcome home today"]
+
+
+def test_image_alt_in_a_heading_is_a_separate_token() -> None:
+    html = '<h1><img alt="Logo">ACME</h1>'
+    assert extract_structure(html)["headings"] == ["Logo ACME"]
+
+
 def test_distinct_links_with_same_shape_are_not_over_deduped() -> None:
     # Two icon-only links to different hrefs must both survive (href in dedup key).
     html = '<a href="/a"><svg></svg></a><a href="/b"><svg></svg></a>'

@@ -253,9 +253,7 @@ class _StructureParser(HTMLParser):
             if tag in _HEADING_TAGS:
                 return
         if tag == "img":
-            # `<h1><img alt="Logo"></h1>`: the heading's accessible name comes from the
-            # image's alt text, which `handle_data` can never see (img has no data).
-            self._append_heading_text(_clean(attr_map.get("alt", "")))
+            self._append_heading_alt(attr_map)
         if tag == "label":
             self._label_depth += 1
             if self._label_depth == 1:
@@ -326,17 +324,18 @@ class _StructureParser(HTMLParser):
                 self._label_elem_idxs = []
 
     def handle_data(self, data: str) -> None:
-        if self._skip_depth:
+        if self._skip_depth or not data:
             return
-        text = data.strip()
-        if not text:
-            return
-        self._append_heading_text(text)
+        # Join text nodes with the SOURCE's own whitespace, not an inserted space: the
+        # source's spacing is what the browser's accessible name has. `<em>…</em>.` became
+        # "… ." here, giving a generated getByRole an accessible name the DOM never has —
+        # the care-bus proof's recorded known defect (2026-12-01). Buffers are collapsed by
+        # `_clean` once, where they are read.
+        self._append_heading_text(data)
         if self._element_text_idx is not None:
-            el = self._elements[self._element_text_idx]
-            el["text"] = (el["text"] + " " + text).strip()
+            self._elements[self._element_text_idx]["text"] += data
         if self._label_depth:
-            self._label_buf = (self._label_buf + " " + text).strip()
+            self._label_buf += data
 
     def _open_heading(self, tag: str, attr_map: dict[str, str]) -> None:
         """Push a heading capture for ``tag``.
@@ -352,12 +351,26 @@ class _StructureParser(HTMLParser):
         self.headings.append("")
         self._heading_stack.append((tag, len(self.headings) - 1))
 
+    def _append_heading_alt(self, attr_map: dict[str, str]) -> None:
+        """`<h1><img alt="Logo"></h1>`: the image's alt is the heading's accname source.
+
+        `handle_data` can never see it (img has no data). A replaced element is a separate
+        accname token, so it carries its own spacing around the raw-joined text.
+        """
+        alt = _clean(attr_map.get("alt", ""))
+        if alt:
+            self._append_heading_text(f" {alt} ")
+
     def _append_heading_text(self, text: str) -> None:
-        """Fold ``text`` into the innermost open heading, if any."""
+        """Fold raw text into the innermost open heading, if any.
+
+        No separator is inserted: adjacent nodes are joined exactly as the source writes
+        them, and ``extract_structure`` collapses the whitespace once on emit.
+        """
         if not text or not self._heading_stack:
             return
         idx = self._heading_stack[-1][1]
-        self.headings[idx] = (self.headings[idx] + " " + text).strip()
+        self.headings[idx] += text
 
     def finalize(self) -> list[InteractiveElementDict]:
         """Resolve accessible names + selectors into adapter-shaped element dicts."""
@@ -458,7 +471,8 @@ def extract_structure(html: str) -> PageStructure:
         logger.debug("html structure parse failed; returning partial structure", exc_info=True)
     truncated = max(0, len(elements) - _MAX_ELEMENTS)
     elements = elements[:_MAX_ELEMENTS]
-    all_headings = [h for h in (parser.headings or []) if h]
+    # Headings accumulate raw source text; collapse the whitespace here, once.
+    all_headings = [h for h in (_clean(x) for x in (parser.headings or [])) if h]
     headings_truncated = max(0, len(all_headings) - _MAX_HEADINGS)
     if headings_truncated:
         logger.debug("html structure: %d headings, capping to %d", len(all_headings), _MAX_HEADINGS)
