@@ -159,6 +159,30 @@ def test_heading_text_survives_nested_inline_tags() -> None:
     assert any(e["tag"] == "a" and e["label"] == "home" for e in out["interactive_elements"])
 
 
+def test_heading_does_not_invent_a_space_before_trailing_punctuation() -> None:
+    # The care-bus proof's recorded known defect: joining `</em>` and `.` with an inserted
+    # space gave a generated getByRole the name "… proves it ." that the DOM never has.
+    html = "<h1>AI that finishes the work — <em>and proves it</em>.</h1>"
+    assert extract_structure(html)["headings"] == ["AI that finishes the work — and proves it."]
+
+
+def test_adjacent_inline_nodes_without_source_space_stay_joined() -> None:
+    # No whitespace in the source means no whitespace in the accessible name.
+    html = '<a href="/x"><span>Save</span><span>now</span></a>'
+    el = next(e for e in extract_structure(html)["interactive_elements"] if e["tag"] == "a")
+    assert el["label"] == "Savenow"
+
+
+def test_multiline_heading_whitespace_collapses_to_single_spaces() -> None:
+    html = '<h1>Welcome\n  <a href="/x">home</a>\n  today</h1>'
+    assert extract_structure(html)["headings"] == ["Welcome home today"]
+
+
+def test_image_alt_in_a_heading_is_a_separate_token() -> None:
+    html = '<h1><img alt="Logo">ACME</h1>'
+    assert extract_structure(html)["headings"] == ["Logo ACME"]
+
+
 def test_distinct_links_with_same_shape_are_not_over_deduped() -> None:
     # Two icon-only links to different hrefs must both survive (href in dedup key).
     html = '<a href="/a"><svg></svg></a><a href="/b"><svg></svg></a>'
@@ -269,3 +293,34 @@ def test_headings_truncation_is_reported() -> None:
     out = extract_structure("".join(f"<h2>H{i}</h2>" for i in range(25)))
     assert out["headings_truncated"] == 5
     assert extract_structure("<h1>only</h1>")["headings_truncated"] == 0
+
+
+# ---------------------------------------------------------------------------
+# role + checkbox accessible-name regressions (grounded QA depends on both)
+# ---------------------------------------------------------------------------
+
+
+def test_interactive_elements_carry_their_aria_role():
+    structure = extract_structure('<a href="/docs">Docs</a><button>Go</button>')
+    by_label = {e["label"]: e["role"] for e in structure["interactive_elements"]}
+    assert by_label["Docs"] == "link"
+    assert by_label["Go"] == "button"
+
+
+def test_checkbox_label_is_the_label_text_not_the_value():
+    """A checkbox's `value` is submitted data, not its accessible name.
+
+    The old precedence recorded `value` ("0"), so a generated step looked for
+    ``getByRole('checkbox', { name: '0' })`` on an app whose real checkbox name is
+    the wrapping label — a locator that can never match.
+    """
+    html = (
+        "<form><fieldset><legend>Dagen</legend>"
+        '<label for="days-0"><input type="checkbox" name="days" value="0" id="days-0">'
+        "maandag</label>"
+        "</fieldset></form>"
+    )
+    structure = extract_structure(html)
+    boxes = [e for e in structure["interactive_elements"] if e["role"] == "checkbox"]
+    assert len(boxes) == 1
+    assert boxes[0]["label"] == "maandag"

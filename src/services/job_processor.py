@@ -7,17 +7,17 @@ import logging
 import re
 import time
 from dataclasses import asdict
-from typing import Any
+from typing import Any, cast
 
 import httpx
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
-from w2v_common.auth.tenant_licence_lane import TenantLicenceLane
 from w2v_common.discovery import service_url
 
 from src.api.constants import STREAM_ACCESSIBILITY, STREAM_DEMO_VIDEO, STREAM_QA_SUITE
 from src.api.schemas.gherkin import GherkinScenario, GherkinStep
 from src.config import get_settings
+from src.database.models import StepCoverage
 from src.services.duration_budget import (
     DurationBudgetPlan,
     narration_word_budgets,
@@ -31,6 +31,10 @@ from src.services.generation.feature_generator import (
     FeatureGenerator,
 )
 from src.services.generation.llm_client import LLMClient
+from src.services.generation.qa_suite import (
+    build_grounded_features,
+    validate_features,
+)
 from src.services.generation.step_def_generator import (
     GUARANTEED_RECORDING_SECONDS_PER_SCENARIO,
     StepCoverageReport,
@@ -40,6 +44,7 @@ from src.services.generation.step_def_generator import (
 from src.services.input.gherkin_parser import GherkinParser
 from src.services.input.html_structure import extract_structure
 from src.services.input.inspection_adapter import InspectionAdapter
+from src.services.input.page_fetcher import FetchedImage, FetchedPage, PageFetcher
 from src.services.job_manager import JobManager
 from src.services.narration.humanizer import (
     MIN_SHORTFALL_WORDS,
@@ -57,6 +62,24 @@ from src.services.package_builder import PackageBuilder
 from src.services.storage_service import StorageService
 
 logger = logging.getLogger(__name__)
+
+#: A JSON-shaped payload at a storage/DB boundary (features, validation reports).
+JsonDict = dict[str, Any]
+
+
+def _grounded_qa_enabled(config: JsonDict) -> bool:
+    """True when this QA job uses the deterministic, snapshot-grounded path.
+
+    ``generation_mode`` defaults to ``grounded`` for the QA stream: the legacy path
+    (LLM-authored features AND LLM-authored step definitions, packaged with the
+    demo-video config) is what shipped unexecutable suites. A job that carries an
+    ``auth_config`` stays on the legacy path — its package needs a storage-state
+    setup project the grounded vocabulary does not model yet.
+    """
+    if config.get("auth_config"):
+        return False
+    return config.get("generation_mode", "grounded") != "legacy"
+
 
 _CLIP_TAG_RE = re.compile(r"^@?(clip-\d+)$")
 
@@ -101,12 +124,6 @@ def _auth_config_from_pack(auth: dict[str, Any]) -> dict[str, Any]:
 
 _MAX_INSPECT_SCREENS = 20
 
-# Per-page ceiling for a caller-uploaded HTML snapshot. A rendered admin page is
-# typically 50-300 KB; 2 MB admits a heavy one and still refuses a payload that
-# would blow the job's memory or the LLM prompt (the structure extractor caps
-# what reaches the model, but the raw html is persisted on the page dict).
-_MAX_SNAPSHOT_HTML_BYTES = 2_000_000
-
 
 def _interior_urls(base_url: str, target_pages: list[str]) -> tuple[list[str], int]:
     """Absolute interior URLs to inspect: the landing page first, then each
@@ -133,6 +150,27 @@ def _interior_urls(base_url: str, target_pages: list[str]) -> tuple[list[str], i
             urls.append(absolute)
     dropped = max(0, len(urls) - _MAX_INSPECT_SCREENS)
     return urls[:_MAX_INSPECT_SCREENS], dropped
+
+
+def _snapshot_entry_page(entry: object) -> dict[str, Any] | None:
+    """One inspection page from a snapshot entry, or ``None`` when unusable."""
+    if not isinstance(entry, dict):
+        return None
+    url = str(entry.get("url") or "").strip()
+    html = entry.get("html")
+    if not url or not isinstance(html, str) or not html:
+        return None
+    links = entry.get("links") or []
+    images = entry.get("images") or []
+    page = FetchedPage(
+        url=url,
+        title=str(entry.get("title") or ""),
+        html=html,
+        text=str(entry.get("text") or ""),
+        links=[str(link) for link in links if isinstance(link, str)],
+        images=[FetchedImage(src=str(src)) for src in images if isinstance(src, str)],
+    )
+    return _page_from_scrape(page)
 
 
 def _page_from_scrape(response: Any) -> dict[str, Any]:
@@ -174,54 +212,6 @@ def _page_from_scrape(response: Any) -> dict[str, Any]:
         "headings_truncated": structure["headings_truncated"],
         # The id/class/testid inventory the assertion-grounding pass judges CSS
         # selectors against. `None` = the DOM was not fully scanned.
-        "dom_tokens": structure["dom_tokens"],
-    }
-
-
-def _page_from_snapshot(raw: dict[str, Any], *, index: int) -> dict[str, Any]:
-    """One inspection ``pages[]`` entry from a caller-uploaded HTML snapshot.
-
-    ``webscraper_service`` is retired, so the caller renders the page (Playwright)
-    and ships the DOM instead. Everything downstream reads is derived HERE, from
-    the same :func:`extract_structure` call ``_page_from_scrape`` uses — a
-    snapshot page and a crawled page are indistinguishable to the generators.
-
-    ``text_content`` must come from the caller (``document.body.innerText``):
-    the grounding pass judges assertions against real rendered text, and deriving
-    it from the raw HTML here would re-introduce script/style noise.
-    """
-    url = raw.get("url")
-    if not isinstance(url, str) or not url.strip():
-        raise RuntimeError(f"html_snapshot page #{index} has no 'url'")
-    html = raw.get("html")
-    if not isinstance(html, str) or not html.strip():
-        raise RuntimeError(f"html_snapshot page {url!r} has no 'html'")
-    if len(html.encode("utf-8")) > _MAX_SNAPSHOT_HTML_BYTES:
-        raise RuntimeError(
-            f"html_snapshot page {url!r} exceeds {_MAX_SNAPSHOT_HTML_BYTES} bytes of html"
-        )
-    structure = extract_structure(html)
-    title = raw.get("title")
-    text = raw.get("text")
-    links = raw.get("links")
-    return {
-        "url": url.strip(),
-        "title": title if isinstance(title, str) else "",
-        "html": html,
-        "text_content": text if isinstance(text, str) else "",
-        "links": [link for link in links if isinstance(link, str)]
-        if isinstance(links, list)
-        else [],
-        "images": [],
-        "headings": structure["headings"],
-        "has_forms": structure["has_forms"],
-        "interactive_elements": structure["interactive_elements"],
-        "page_type": structure["page_type"],
-        # Truncation counters ride along for the same reason as in
-        # `_page_from_scrape`: absence in a CAPPED list is not evidence of absence,
-        # and the grounding pass deletes assertions that name absent elements.
-        "elements_truncated": structure["elements_truncated"],
-        "headings_truncated": structure["headings_truncated"],
         "dom_tokens": structure["dom_tokens"],
     }
 
@@ -393,11 +383,6 @@ class JobProcessor:
         self._package_builder = PackageBuilder(self._storage)
         self._narration_engine: NarrationTemplateEngine | None = None
         self._settings = settings
-        # WEBSCRAPER_AUTH_MODE: shared (default) or tenant_licence, where the
-        # web-inspection scrape carries the job tenant's OWN minted w2v licence
-        # (the job task inherits the request's vouched identity, see
-        # services/background.py) and never the shared/request token.
-        self._webscraper_lane = TenantLicenceLane("webscraper")
 
     async def aclose(self) -> None:
         """Release per-processor transports (the MinIO client's aiohttp session)."""
@@ -486,6 +471,14 @@ class JobProcessor:
         # 3. Generate features (LLM)
         features = await self._generate_features(stream, inspection, config)
 
+        # 3a. Grounded QA: drop every scenario the snapshot cannot prove. A suite
+        # with nothing left raises here — shipping an empty package as "completed"
+        # is the silent-zero failure this service exists to prevent.
+        grounded_qa = stream == STREAM_QA_SUITE and _grounded_qa_enabled(config)
+        grounding_report: JsonDict | None = None
+        if grounded_qa:
+            features, grounding_report = validate_features(features, inspection)
+
         # 3b. Split the ORDERED film duration across the scenarios that were
         # ACTUALLY generated (never the requested cap — the generator routinely
         # emits fewer, and budgeting against an unfilled cap under-runs every
@@ -493,11 +486,9 @@ class JobProcessor:
         # backward-compatibility contract: every step below is then a no-op.
         budget = self._plan_budget(stream, features, config)
 
-        # 4. Generate step definitions. The knowledge-pack showcase path uses the
-        # fixed deterministic step vocabulary (no LLM invents steps); every other
-        # path asks the LLM to implement steps against the inspected selectors.
-        platform = inspection.get("platform", "web")
-        auth_config = config.get("auth_config")
+        # 4. Generate step definitions. The knowledge-pack showcase path and the
+        # grounded QA path use fixed deterministic vocabularies (no LLM invents
+        # steps); every other path asks the LLM against the inspected selectors.
         # Stub visibility: an auto-stubbed step PASSES WITHOUT ACTING, so a
         # heavily-stubbed "demo" films a page that never changed. The generator is
         # the only place that knows the share; carry it out per job (never on the
@@ -509,17 +500,14 @@ class JobProcessor:
                 for concept in feature.get(UNGROUNDED_CONCEPTS_KEY) or []
             ]
         )
-        if config.get("knowledge_screens"):
-            step_defs = self._config_gen.read_showcase_steps()
-        else:
-            step_defs = await self._step_def_gen.generate(
-                features,
-                inspection,
-                platform,
-                auth_config=auth_config,
-                recording=(stream == STREAM_DEMO_VIDEO),
-                coverage=coverage,
-            )
+        step_defs = await self._generate_step_definitions(
+            features=features,
+            inspection=inspection,
+            config=config,
+            stream=stream,
+            coverage=coverage,
+            grounded_qa=grounded_qa,
+        )
 
         # 4b. Make the DWELL proportionate to the order. Both step-def paths land
         # here — the LLM path above and the deterministic showcase path, whose
@@ -546,24 +534,14 @@ class JobProcessor:
                 )
 
         # 5. Generate config files (deterministic)
-        base_url = inspection.get("base_url", "")
-        has_auth = bool(auth_config)
-        # Video streams keep a missing step runnable (so the suite still records);
-        # the strict QA streams want a missing step to fail at generation time.
-        missing_steps = (
-            "fail-on-gen" if stream in (STREAM_QA_SUITE, STREAM_ACCESSIBILITY) else "fail-on-run"
+        auth_config = config.get("auth_config")
+        playwright_config, package_json, tsconfig, auth_setup = self._generate_config_files(
+            inspection=inspection,
+            stream=stream,
+            auth_config=auth_config,
+            grounded_qa=grounded_qa,
+            locale=config.get("locale"),
         )
-        playwright_config = self._config_gen.generate_playwright_config(
-            base_url, platform, has_auth=has_auth, missing_steps=missing_steps
-        )
-        package_json = self._config_gen.generate_package_json()
-        tsconfig = self._config_gen.generate_tsconfig()
-
-        # 5b. Generate auth setup file if auth is configured
-        auth_setup: str | None = None
-        if auth_config:
-            login_url = auth_config.get("login_url", base_url)
-            auth_setup = self._config_gen.generate_auth_setup(login_url)
 
         # 6. Store all artifacts to disk. Recording packages (demo_video) ship the
         # shared app-agnostic step-helper lib so their steps import it.
@@ -577,7 +555,8 @@ class JobProcessor:
             tsconfig,
             auth_setup=auth_setup,
             lib_files=lib_files,
-            coverage=coverage if stream == STREAM_DEMO_VIDEO else None,
+            coverage=coverage if (stream == STREAM_DEMO_VIDEO or grounded_qa) else None,
+            validation=grounding_report,
         )
 
         # 7. Generate narration (if enabled). For the knowledge-pack path the
@@ -635,6 +614,11 @@ class JobProcessor:
         # consumed — a permanent swallowed-404 dead-signal — so it was removed.)
         downstream_jobs: dict[str, Any] = {}
         elapsed = time.monotonic() - t0
+        coverage_payload: JsonDict = dict(coverage.as_dict())
+        if grounding_report is not None:
+            # One place a consumer looks to learn whether the delivered suite was
+            # cut down by grounding, and why.
+            coverage_payload["grounding_validation"] = grounding_report
         await JobManager.mark_completed(
             db,
             job_id,
@@ -644,7 +628,7 @@ class JobProcessor:
             narration_script=narration_script,
             downstream_jobs=downstream_jobs or None,
             generation_time_seconds=elapsed,
-            step_coverage=coverage.as_dict(),
+            step_coverage=cast(StepCoverage, coverage_payload),
         )
         if coverage.degraded:
             logger.warning(
@@ -726,27 +710,22 @@ class JobProcessor:
         *,
         target_url: str,
         config: dict[str, Any],
-        effective_token: str,
+        tenant_id: str | None,
     ) -> dict[str, Any]:
-        """Inspect a live site — authenticated + multi-screen where possible.
+        """Inspect a live site with the in-service fetcher.
 
-        The old path scraped ONE unauthenticated landing page, so every generated
-        selector came from a single public screen (weak steps). Now:
+        The fetcher renders each page with headless Chromium (or fetches static
+        HTML when ``javascript_enabled`` is false), so interior routes listed in
+        ``target_pages`` are inspected alongside the landing page and the
+        generated steps hit REAL interior screens.
 
-        * ``auth_config`` (from the demo request) is forwarded to the scrape, so a
-          login-gated app is inspected as an authenticated session (webscraper resolves
-          the credential and drives a Playwright login) instead of bouncing to a
-          login wall.
-        * ``target_pages`` (interior routes) are resolved against the base and
-          inspected together via ``scrape_bulk`` — webscraper logs in once and reuses the
-          session across them — so generated steps hit REAL interior screens, not
-          just the landing page.
+        Login-gated apps are reached by uploading a Playwright storage-state JSON
+        under the caller's upload prefix and naming it as
+        ``auth_config.storage_state_path``; the job row stores only that
+        reference, never the credential itself.
         """
-        import httpx
-        from w2v_common.clients import WebscraperClient
-        from w2v_common.clients._ssl import get_ssl_context
-
-        auth_config = config.get("auth_config")
+        auth_config = config.get("auth_config") or {}
+        storage_state = await self._storage_state_for(auth_config, tenant_id=tenant_id)
         urls, dropped = _interior_urls(target_url, config.get("target_pages") or [])
         if dropped:
             logger.warning(
@@ -755,112 +734,178 @@ class JobProcessor:
                 dropped,
             )
 
-        ws_client = WebscraperClient(
-            base_url=service_url("webscraper"),
-            license_token=effective_token or None,
-            ssl_context=get_ssl_context(),
-            licence_lane=self._webscraper_lane,
-        )
+        fetcher = PageFetcher()
         try:
-            # webscraper POST /api/scrape/bulk returns the rendered html inline —
-            # required for _page_from_scrape to derive headings/forms/selectors.
-            # Used for single AND multi URL (single → a one-element batch);
-            # _MAX_INSPECT_SCREENS keeps the batch far under MAX_BULK_URLS (100).
-            # post-load delay lets client-rendered SPAs hydrate before we snapshot the DOM
-            try:
-                responses = await ws_client.scrape_bulk(urls, auth_config=auth_config, delay=2.0)
-            except httpx.HTTPStatusError as exc:
-                # Unlike KagScrapeClient, a non-2xx RAISES; keep the degrade path
-                # (the same RuntimeError the old per-page ``.error`` check produced).
-                raise RuntimeError(f"Failed to crawl {target_url}: {exc}") from exc
-            pages = [_page_from_scrape(r) for r in responses if not r.error]
-            if not pages:
-                first_error = next((r.error for r in responses if r.error), "no pages returned")
-                raise RuntimeError(f"Failed to crawl {target_url}: {first_error}")
-            crawl_data = {"pages": pages, "url": target_url}
-            return asdict(self._adapter.from_web_crawl(crawl_data))
+            responses = await fetcher.fetch_pages(
+                urls,
+                javascript_enabled=bool(config.get("javascript_enabled", True)),
+                auth_config=auth_config,
+                storage_state=storage_state,
+            )
         finally:
-            await ws_client.close()
+            await fetcher.close()
+
+        pages = [_page_from_scrape(r) for r in responses if not r.error]
+        if not pages:
+            first_error = next((r.error for r in responses if r.error), "no pages returned")
+            raise RuntimeError(f"Failed to fetch {target_url}: {first_error}")
+        crawl_data = {"pages": pages, "url": target_url}
+        return asdict(self._adapter.from_web_crawl(crawl_data))
+
+    async def _resolve_gherkin_upload_input(
+        self, *, config: dict[str, Any], tenant_id: str | None
+    ) -> dict[str, Any]:
+        """Parse caller-uploaded feature files into a synthetic inspection result.
+
+        ``feature_files`` is caller-supplied verbatim from the request body, so
+        each entry is confined to the CALLER's own upload prefix
+        (``uploads/{tenant_id}/``) by the storage chokepoint. A reference naming
+        another tenant's upload reads as absent and is skipped; ``tenant_id`` is
+        threaded from the request (never read off ``request.state`` down here)
+        and an absent tenant refuses everything.
+        """
+        feature_files = config.get("feature_files", [])
+        all_features: list[dict[str, Any]] = []
+        # ⚠️ COUNT the refs that contributed nothing. ``retrieve_text`` returns
+        # ``None`` for an absent/unreadable/cross-tenant ref and ``""`` for an
+        # empty object; the old ``if text:`` collapsed both into a silent
+        # ``continue``. A REFUSED ref is logged inside ``storage_service.retrieve``,
+        # but a genuine MISS is not, and neither reached the job row or the
+        # caller — so a job whose every upload was dropped ran on an EMPTY
+        # corpus, let the generator invent the content, and completed green.
+        # Counting is the whole fix: it does not fail the job (no comparable case
+        # in this method does), it makes the loss expressible and loud.
+        dropped_refs = 0
+        for path in feature_files:
+            text = await self._storage.retrieve_text(path, tenant_id=tenant_id or "")
+            if not text:
+                dropped_refs += 1
+                continue
+            parsed = self._parser.parse_feature_text(text)
+            all_features.append(parsed.model_dump())
+        if dropped_refs:
+            logger.warning(
+                "gherkin_upload: %d of %d feature_files refs were unreadable, absent, "
+                "empty, or outside this tenant's upload prefix and contributed NO "
+                "content (tenant=%s)",
+                dropped_refs,
+                len(feature_files),
+                tenant_id or "<unset>",
+            )
+        # Build a synthetic inspection result from parsed features. The two
+        # counters ride along into ``job.inspection_data`` (the row field this
+        # dict is persisted to) so the loss is auditable per job and readable
+        # through /result, not only in a pod log line.
+        return {
+            "pages": [],
+            "navigation_graph": [],
+            "platform": "web",
+            "base_url": "",
+            "parsed_features": all_features,
+            "requested_feature_refs": len(feature_files),
+            "dropped_feature_refs": dropped_refs,
+        }
+
+    async def _resolve_mobile_app_input(
+        self, *, app_path: str, effective_token: str
+    ) -> dict[str, Any]:
+        """Inspect a mobile app through ``app_inspector_service`` (legacy path)."""
+        from src.services.input.app_inspector_client import AppInspectorClient
+
+        client = AppInspectorClient(service_url("app_inspector"), license_token=effective_token)
+        try:
+            insp_job_id = await client.start_inspection(app_path)
+            insp_data = await client.wait_for_inspection(insp_job_id)
+            result = self._adapter.from_mobile_inspection(insp_data)
+            return asdict(result)
+        finally:
+            await client.close()
+
+    async def _storage_state_for(
+        self,
+        auth_config: dict[str, Any],
+        *,
+        tenant_id: str | None,
+    ) -> dict[str, Any] | None:
+        """Read a Playwright storage-state JSON from the caller's upload prefix.
+
+        ``storage_state_path`` is a storage reference (the same tenant-confinement
+        chokepoint as ``feature_files``); a reference that resolves outside the
+        caller's prefix reads as absent and the job fails loudly.
+        """
+        ref = auth_config.get("storage_state_path")
+        if not ref:
+            return None
+        if not tenant_id:
+            raise RuntimeError(
+                "auth_config.storage_state_path requires a tenant identity on the request"
+            )
+        text = await self._storage.retrieve_text(str(ref), tenant_id=tenant_id)
+        if not text:
+            raise RuntimeError(
+                f"storage_state_path {ref!r} is absent, empty, or outside this tenant's uploads"
+            )
+        try:
+            state = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"storage_state_path {ref!r} is not valid JSON: {exc}") from exc
+        if not isinstance(state, dict) or not isinstance(state.get("cookies"), list):
+            raise RuntimeError(
+                f"storage_state_path {ref!r} must hold a Playwright storage-state object "
+                "(with a 'cookies' list)"
+            )
+        return state
 
     async def _resolve_html_snapshot_input(
         self,
         *,
         config: dict[str, Any],
-        tenant_id: str,
+        tenant_id: str | None,
     ) -> dict[str, Any]:
-        """Inspect caller-uploaded HTML pages — the crawl's replacement.
+        """Inspect caller-captured pages from an uploaded ``html_snapshot_path``.
 
-        The caller renders (Playwright, or curl behind a login) and uploads
-        ``[{url, html, title?, text?, links?}]`` to ``uploads/{tenant_id}/``; this
-        method derives the SAME inspection a ``webscraper`` crawl produced, via
-        the shared :func:`_page_from_snapshot` → :func:`extract_structure` →
-        ``from_web_crawl`` path. No peer service is called, so generation works
-        with webscraper retired and never needs network access to the app under
-        test.
-
-        Confinement: ``retrieve_text`` returns ``None`` for a path outside this
-        tenant's upload prefix, which surfaces here as a hard failure rather than
-        an empty inspection the feature generator would happily invent from.
+        The snapshot is a JSON list of ``{url, html, title?, text?, links?,
+        images?}`` entries — exactly what a Playwright capture writes — so an
+        authenticated or VPN-only app can be inspected without the cluster
+        reaching it. Structure is derived by the same ``extract_structure`` the
+        live-fetch path uses.
         """
-        path = config.get("html_snapshot_path") or ""
-        if not path:
-            raise RuntimeError("html_snapshot_path is required for input_type=html_snapshot")
-
-        raw_text = await self._storage.retrieve_text(path, tenant_id=tenant_id)
-        if not raw_text:
+        ref = config.get("html_snapshot_path")
+        if not ref:
+            raise RuntimeError("html_snapshot_path is required for html_snapshot input")
+        if not tenant_id:
+            raise RuntimeError("html_snapshot_path requires a tenant identity on the request")
+        text = await self._storage.retrieve_text(str(ref), tenant_id=tenant_id)
+        if not text:
             raise RuntimeError(
-                f"html_snapshot: {path!r} is absent, empty, or outside uploads/{tenant_id}/"
+                f"html_snapshot_path {ref!r} is absent, empty, or outside this tenant's uploads"
             )
         try:
-            raw_pages = json.loads(raw_text)
+            entries = json.loads(text)
         except json.JSONDecodeError as exc:
-            raise RuntimeError(f"html_snapshot: {path!r} is not valid JSON: {exc}") from exc
-        if not isinstance(raw_pages, list) or not raw_pages:
-            raise RuntimeError("html_snapshot: expected a non-empty JSON array of pages")
-        if len(raw_pages) > _MAX_INSPECT_SCREENS:
+            raise RuntimeError(f"html_snapshot_path {ref!r} is not valid JSON: {exc}") from exc
+        if not isinstance(entries, list):
+            raise RuntimeError(f"html_snapshot_path {ref!r} must hold a JSON list of pages")
+        if len(entries) > _MAX_INSPECT_SCREENS:
+            logger.warning(
+                "html_snapshot capped at %d pages; dropped %d",
+                _MAX_INSPECT_SCREENS,
+                len(entries) - _MAX_INSPECT_SCREENS,
+            )
+            entries = entries[:_MAX_INSPECT_SCREENS]
+
+        pages: list[dict[str, Any]] = []
+        for entry in entries:
+            page = _snapshot_entry_page(entry)
+            if page is not None:
+                pages.append(page)
+        if not pages:
             raise RuntimeError(
-                f"html_snapshot: at most {_MAX_INSPECT_SCREENS} pages, got {len(raw_pages)}"
+                f"html_snapshot_path {ref!r} contains no usable pages "
+                "(each entry needs a non-empty 'url' and 'html')"
             )
-        if not all(isinstance(page, dict) for page in raw_pages):
-            raise RuntimeError("html_snapshot: every entry must be an object")
-
-        pages = [_page_from_snapshot(page, index=i) for i, page in enumerate(raw_pages)]
-        logger.debug("html_snapshot: %d pages from %s", len(pages), path)
-        return asdict(
-            self._adapter.from_web_crawl(
-                {"pages": pages, "base_url": pages[0]["url"], "url": pages[0]["url"]}
-            )
-        )
-
-    async def _resolve_site_input(
-        self,
-        *,
-        input_type: str,
-        target_url: str,
-        config: dict[str, Any],
-        tenant_id: str | None,
-        effective_token: str,
-    ) -> dict[str, Any]:
-        """Resolve the two page-level site inputs into a crawl-shaped inspection.
-
-        ``web_url`` crawls a live site through webscraper; ``html_snapshot`` takes
-        the caller's rendered DOM instead (webscraper is retired). They live in one
-        method because they are the only two sources producing this inspection:
-        giving each its own branch in ``_resolve_input`` pushed that dispatcher past
-        ruff's C901 ceiling, and the house answer to that is to extract, never to
-        ``noqa``.
-        """
-        if input_type == "web_url":
-            return await self._resolve_web_url_input(
-                target_url=target_url,
-                config=config,
-                effective_token=effective_token,
-            )
-        if not tenant_id:
-            raise RuntimeError(
-                "html_snapshot input requires a tenant id (uploads/{tenant_id}/ confinement)"
-            )
-        return await self._resolve_html_snapshot_input(config=config, tenant_id=tenant_id)
+        crawl_data = {"pages": pages, "url": pages[0]["url"]}
+        return asdict(self._adapter.from_web_crawl(crawl_data))
 
     async def _resolve_input(
         self,
@@ -874,87 +919,34 @@ class JobProcessor:
     ) -> dict[str, Any]:
         """Resolve input source into normalized inspection data.
 
-        ``license_token`` (the request-scoped license token) is forwarded to
-        downstream peer-service clients (webscraper, app_inspector) so they
-        authenticate via ``X-Tenant-Id: Bearer <token>`` rather than relying
-        on the trusted-network fallback. Falls back to the static
-        ``settings.downstream.license_token`` for back-compat when the
-        request-scoped token is not available (e.g. background reprocessing).
+        ``license_token`` (the request-scoped license token) is forwarded to the
+        remaining downstream peer client (app_inspector) so it authenticates via
+        ``X-Tenant-Id: Bearer <token>`` rather than relying on the trusted-network
+        fallback. Falls back to the static ``settings.downstream.license_token``
+        for back-compat when the request-scoped token is not available (e.g.
+        background reprocessing).
         """
         effective_token = license_token or getattr(self._settings.downstream, "license_token", "")
         if input_type == "knowledge":
             return self._resolve_knowledge_input(config)
 
-        if input_type in ("web_url", "html_snapshot"):
-            return await self._resolve_site_input(
-                input_type=input_type,
+        if input_type == "web_url":
+            return await self._resolve_web_url_input(
                 target_url=target_url,
                 config=config,
                 tenant_id=tenant_id,
-                effective_token=effective_token,
             )
 
-        if input_type == "mobile_app":
-            from src.services.input.app_inspector_client import AppInspectorClient
+        if input_type == "html_snapshot":
+            return await self._resolve_html_snapshot_input(config=config, tenant_id=tenant_id)
 
-            client = AppInspectorClient(service_url("app_inspector"), license_token=effective_token)
-            try:
-                insp_job_id = await client.start_inspection(app_path)
-                insp_data = await client.wait_for_inspection(insp_job_id)
-                result = self._adapter.from_mobile_inspection(insp_data)
-                return asdict(result)
-            finally:
-                await client.close()
+        if input_type == "mobile_app":
+            return await self._resolve_mobile_app_input(
+                app_path=app_path, effective_token=effective_token
+            )
 
         if input_type == "gherkin_upload":
-            # ``feature_files`` is caller-supplied verbatim from the request body,
-            # so each entry is confined to the CALLER's own upload prefix
-            # (``uploads/{tenant_id}/``) by the storage chokepoint. A reference
-            # naming another tenant's upload reads as absent and is skipped;
-            # ``tenant_id`` is threaded from the request (never read off
-            # ``request.state`` down here) and an absent tenant refuses everything.
-            feature_files = config.get("feature_files", [])
-            all_features: list[dict[str, Any]] = []
-            # ⚠️ COUNT the refs that contributed nothing. ``retrieve_text``
-            # returns ``None`` for an absent/unreadable/cross-tenant ref and
-            # ``""`` for an empty object; the old ``if text:`` collapsed both
-            # into a silent ``continue``. A REFUSED ref is logged inside
-            # ``storage_service.retrieve``, but a genuine MISS is not, and
-            # neither reached the job row or the caller — so a job whose every
-            # upload was dropped ran on an EMPTY corpus, let the generator
-            # invent the content, and completed green. Counting is the whole
-            # fix: it does not fail the job (no comparable case in this method
-            # does), it makes the loss expressible and loud.
-            dropped_refs = 0
-            for path in feature_files:
-                text = await self._storage.retrieve_text(path, tenant_id=tenant_id or "")
-                if not text:
-                    dropped_refs += 1
-                    continue
-                parsed = self._parser.parse_feature_text(text)
-                all_features.append(parsed.model_dump())
-            if dropped_refs:
-                logger.warning(
-                    "gherkin_upload: %d of %d feature_files refs were unreadable, absent, "
-                    "empty, or outside this tenant's upload prefix and contributed NO "
-                    "content (tenant=%s)",
-                    dropped_refs,
-                    len(feature_files),
-                    tenant_id or "<unset>",
-                )
-            # Build a synthetic inspection result from parsed features. The two
-            # counters ride along into ``job.inspection_data`` (the row field
-            # this dict is persisted to) so the loss is auditable per job and
-            # readable through /result, not only in a pod log line.
-            return {
-                "pages": [],
-                "navigation_graph": [],
-                "platform": "web",
-                "base_url": "",
-                "parsed_features": all_features,
-                "requested_feature_refs": len(feature_files),
-                "dropped_feature_refs": dropped_refs,
-            }
+            return await self._resolve_gherkin_upload_input(config=config, tenant_id=tenant_id)
 
         if input_type == "inspection_passthrough":
             inspection_job_id = config.get("inspection_job_id", "")
@@ -991,6 +983,16 @@ class JobProcessor:
         empty deliverable — the silent-zero class this service exists to avoid.
         """
         if stream == "qa_suite":
+            if _grounded_qa_enabled(config):
+                # Deterministic floor: page contracts + captured-link navigation,
+                # built only from the snapshot. The opt-in LLM pass may add more,
+                # but it speaks the same closed vocabulary and is validated below.
+                features = build_grounded_features(inspection, config)
+                if config.get("include_llm_scenarios"):
+                    features = features + await self._feature_gen.generate_grounded_qa_features(
+                        inspection, config
+                    )
+                return features
             features = await self._feature_gen.generate_qa_features(inspection, config)
         elif stream == "accessibility":
             features = await self._feature_gen.generate_accessibility_features(inspection, config)
@@ -1016,6 +1018,78 @@ class JobProcessor:
             )
         return features
 
+    async def _generate_step_definitions(
+        self,
+        *,
+        features: list[JsonDict],
+        inspection: JsonDict,
+        config: JsonDict,
+        stream: str,
+        coverage: StepCoverageReport,
+        grounded_qa: bool,
+    ) -> list[JsonDict]:
+        """Pick the step-definition source for this job.
+
+        Deterministic first: a knowledge pack or a grounded QA job ships a fixed,
+        CI-compiled vocabulary. Only the remaining streams ask the LLM.
+        """
+        if config.get("knowledge_screens"):
+            return self._config_gen.read_showcase_steps()
+        if grounded_qa:
+            # No LLM writes TypeScript on this path; that is what shipped createBd(),
+            # non-async arrows and quoted "{string}" placeholders.
+            return self._config_gen.read_qa_steps()
+        return await self._step_def_gen.generate(
+            features,
+            inspection,
+            inspection.get("platform", "web"),
+            auth_config=config.get("auth_config"),
+            recording=(stream == STREAM_DEMO_VIDEO),
+            coverage=coverage,
+        )
+
+    def _generate_config_files(
+        self,
+        *,
+        inspection: JsonDict,
+        stream: str,
+        auth_config: JsonDict | None,
+        grounded_qa: bool,
+        locale: str | None = None,
+    ) -> tuple[str, str, str, str | None]:
+        """Return ``(playwright_config, package_json, tsconfig, auth_setup)``."""
+        base_url = inspection.get("base_url", "")
+        if grounded_qa:
+            # QA config: video OFF, one browser, env-overridable baseURL/locale. The
+            # demo scaffold's 1080p video x two browsers is why the NetCare run hung.
+            playwright_config = self._config_gen.generate_qa_config(base_url, locale=locale)
+        else:
+            # Video streams keep a missing step runnable (so the suite still records);
+            # the strict streams want a missing step to fail at generation time.
+            missing_steps = (
+                "fail-on-gen"
+                if stream in (STREAM_QA_SUITE, STREAM_ACCESSIBILITY)
+                else "fail-on-run"
+            )
+            playwright_config = self._config_gen.generate_playwright_config(
+                base_url,
+                inspection.get("platform", "web"),
+                has_auth=bool(auth_config),
+                missing_steps=missing_steps,
+            )
+        auth_setup: str | None = None
+        if auth_config:
+            login_url = auth_config.get("login_url", base_url)
+            auth_setup = self._config_gen.generate_auth_setup(login_url)
+        return (
+            playwright_config,
+            self._config_gen.generate_qa_package_json()
+            if grounded_qa
+            else self._config_gen.generate_package_json(),
+            self._config_gen.generate_tsconfig(),
+            auth_setup,
+        )
+
     async def _store_artifacts(
         self,
         job_id: str,
@@ -1028,7 +1102,8 @@ class JobProcessor:
         auth_setup: str | None = None,
         lib_files: dict[str, str] | None = None,
         coverage: StepCoverageReport | None = None,
-    ) -> dict[str, Any]:
+        validation: JsonDict | None = None,
+    ) -> JsonDict:
         """Write all generated files to storage and return path mapping."""
         paths: dict[str, Any] = {"feature_files": [], "step_def_files": []}
 
@@ -1069,6 +1144,15 @@ class JobProcessor:
                 job_id,
                 json.dumps(coverage.as_dict(), indent=2, sort_keys=True),
                 "step_coverage.json",
+            )
+
+        if validation is not None:
+            # Same rule for grounding: the runner must be able to see which scenarios
+            # were rejected (and why) without polling the API.
+            paths["grounding_validation"] = await self._storage.store_text(
+                job_id,
+                json.dumps(validation, indent=2, sort_keys=True),
+                "validation.json",
             )
 
         return paths

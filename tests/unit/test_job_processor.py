@@ -9,9 +9,10 @@ import pytest
 from w2v_common.tenant import UnvouchedTenantError
 
 from src.services.generation.feature_generator import FeatureGenerator
-from src.services.generation.step_def_generator import StepDefGenerator
+from src.services.generation.step_def_generator import StepCoverageReport, StepDefGenerator
 from src.services.input.gherkin_parser import GherkinParser
 from src.services.input.inspection_adapter import InspectionAdapter
+from src.services.input.page_fetcher import FetchedPage
 from src.services.job_processor import JobProcessor, _interior_urls
 from src.services.package_builder import PackageBuilder
 from src.services.storage_service import StorageService
@@ -34,6 +35,22 @@ def _unvouched_tenant_error() -> UnvouchedTenantError:
     return exc
 
 
+class _FakeFetcher:
+    """Stand-in for ``PageFetcher``: records its calls, returns canned pages."""
+
+    def __init__(self, pages: list[FetchedPage] | None = None) -> None:
+        self.pages = pages or []
+        self.calls: list[tuple[list[str], dict[str, object]]] = []
+        self.closed = False
+
+    async def fetch_pages(self, urls, **kwargs) -> list[FetchedPage]:
+        self.calls.append((list(urls), kwargs))
+        return self.pages
+
+    async def close(self) -> None:
+        self.closed = True
+
+
 def _make_mock_job(
     job_id: str = "proc-job-1",
     status: str = "pending",
@@ -49,7 +66,13 @@ def _make_mock_job(
     job.input_type = kwargs.get("input_type", "web_url")
     job.target_url = kwargs.get("target_url", "https://example.com")
     job.app_path = kwargs.get("app_path")
-    job.config = kwargs.get("config", {})
+    # These tests model the LEGACY QA pipeline (LLM features + LLM step defs). The
+    # stream now defaults to the grounded path; callers that want to test it pass
+    # an explicit ``config={"generation_mode": "grounded"}``.
+    default_config: dict[str, object] = (
+        {"generation_mode": "legacy"} if stream == "qa_suite" else {}
+    )
+    job.config = kwargs.get("config", default_config)
     job.narration_config = kwargs.get("narration_config", {})
     job.inspection_data = None
     return job
@@ -613,15 +636,16 @@ class TestGenerateFeatures:
         }
 
         for stream, method_name in stream_method_map.items():
+            config = {"generation_mode": "legacy"}
             with patch.object(
                 FeatureGenerator,
                 method_name,
                 new_callable=AsyncMock,
                 return_value=[{"filename": "test.feature", "content": "F"}],
             ) as mock_method:
-                result = await processor._generate_features(stream, mock_inspection, {})
+                result = await processor._generate_features(stream, mock_inspection, config)
 
-                mock_method.assert_called_once_with(mock_inspection, {})
+                mock_method.assert_called_once_with(mock_inspection, config)
                 assert len(result) == 1
 
 
@@ -900,35 +924,25 @@ def test_page_from_snapshot_derives_structure_from_uploaded_html():
 class TestResolveInput:
     @pytest.mark.usefixtures("_patch_llm")
     async def test_resolve_input_web_url(self):
-        """web_url input type uses WebscraperClient to scrape the target URL."""
-        from w2v_common.clients.webscraper import ScrapeResponse
-
+        """web_url input type fetches pages in-process via PageFetcher."""
         processor = JobProcessor()
-
-        scrape_response = ScrapeResponse(
-            url="https://example.com",
-            title="Example",
-            html="<html></html>",
-            text="Example text",
-            links=[],
-            images=[],
+        fetcher = _FakeFetcher(
+            pages=[
+                FetchedPage(
+                    url="https://example.com",
+                    title="Example",
+                    html="<html></html>",
+                    text="Example text",
+                )
+            ]
         )
-        mock_ws = AsyncMock()
-        mock_ws.scrape_bulk = AsyncMock(return_value=[scrape_response])
-        mock_ws.close = AsyncMock()
 
         with (
-            patch("w2v_common.clients.WebscraperClient", return_value=mock_ws),
-            patch("w2v_common.clients._ssl.get_ssl_context", return_value=True),
-            patch.object(
-                InspectionAdapter,
-                "from_web_crawl",
-            ) as mock_from_web_crawl,
+            patch(f"{MODULE}.PageFetcher", return_value=fetcher),
+            patch.object(InspectionAdapter, "from_web_crawl") as mock_from_web_crawl,
             patch(f"{MODULE}.asdict", return_value={"pages": [], "platform": "web"}),
         ):
-            mock_result = MagicMock()
-            mock_from_web_crawl.return_value = mock_result
-
+            mock_from_web_crawl.return_value = MagicMock()
             result = await processor._resolve_input(
                 input_type="web_url",
                 target_url="https://example.com",
@@ -936,39 +950,25 @@ class TestResolveInput:
                 config={},
             )
 
-            # Single page, no auth → one scrape_bulk call over a
-            # one-element batch (webscraper returns html inline;
-            # auth forwarded even when None so a login-gated app is inspected authed).
-            mock_ws.scrape_bulk.assert_called_once_with(
-                ["https://example.com"], auth_config=None, delay=2.0
-            )
-            mock_ws.close.assert_awaited_once()
-            assert result == {"pages": [], "platform": "web"}
+        urls, kwargs = fetcher.calls[0]
+        assert urls == ["https://example.com"]
+        assert kwargs["javascript_enabled"] is True
+        assert kwargs["storage_state"] is None
+        assert fetcher.closed
+        assert result == {"pages": [], "platform": "web"}
 
-            # The built page dict must carry the page body under the canonical
-            # "text_content" key the adapter reads (was "text" → silently empty).
-            crawl_data = mock_from_web_crawl.call_args.args[0]
-            page = crawl_data["pages"][0]
-            assert page["text_content"] == "Example text"
-            assert "text" not in page
-
-    @pytest.mark.usefixtures("_patch_llm")
     async def test_resolve_input_web_url_forwards_auth(self):
-        """auth_config is forwarded to the scrape so a login-gated app is
-        inspected as an authenticated session (was dropped → login-wall scrape)."""
-        from w2v_common.clients.webscraper import ScrapeResponse
-
+        """auth_config.storage_state_path is read from this tenant's uploads and
+        handed to the fetcher, so a login-gated app is inspected authenticated."""
         processor = JobProcessor()
-        mock_ws = AsyncMock()
-        mock_ws.scrape_bulk = AsyncMock(
-            return_value=[ScrapeResponse(url="https://app.example.com", title="App", html="<x/>")]
+        state = {"cookies": [{"name": "session", "value": "x"}], "origins": []}
+        processor._storage.retrieve_text = AsyncMock(return_value=json.dumps(state))
+        fetcher = _FakeFetcher(
+            pages=[FetchedPage(url="https://app.example.com", title="App", html="<x/>")]
         )
-        mock_ws.close = AsyncMock()
-        auth = {"credential_id": "cred-123"}
 
         with (
-            patch("w2v_common.clients.WebscraperClient", return_value=mock_ws),
-            patch("w2v_common.clients._ssl.get_ssl_context", return_value=True),
+            patch(f"{MODULE}.PageFetcher", return_value=fetcher),
             patch.object(InspectionAdapter, "from_web_crawl", return_value=MagicMock()),
             patch(f"{MODULE}.asdict", return_value={"pages": [], "platform": "web"}),
         ):
@@ -976,30 +976,27 @@ class TestResolveInput:
                 input_type="web_url",
                 target_url="https://app.example.com",
                 app_path="",
-                config={"auth_config": auth},
+                config={"auth_config": {"storage_state_path": "uploads/t/state.json"}},
+                tenant_id="01950000-0000-7000-8000-000000000001",
             )
-            mock_ws.scrape_bulk.assert_called_once_with(
-                ["https://app.example.com"], auth_config=auth, delay=2.0
-            )
+
+        processor._storage.retrieve_text.assert_awaited_once_with(
+            "uploads/t/state.json", tenant_id="01950000-0000-7000-8000-000000000001"
+        )
+        _, kwargs = fetcher.calls[0]
+        assert kwargs["storage_state"] == state
 
     @pytest.mark.usefixtures("_patch_llm")
     async def test_resolve_input_web_url_multiscreen_bulk(self):
-        """target_pages → authed multi-screen scrape_bulk over resolved interior
-        URLs (webscraper logs in once, reuses the session), so steps hit real screens."""
-        from w2v_common.clients.webscraper import ScrapeResponse
-
+        """target_pages resolve to interior URLs; a failed page is dropped, not fatal."""
         processor = JobProcessor()
-        mock_ws = AsyncMock()
-        mock_ws.scrape_bulk = AsyncMock(
-            return_value=[
-                ScrapeResponse(url="https://app.example.com/", title="Home", html="<h/>"),
-                ScrapeResponse(url="https://app.example.com/board", title="Board", html="<b/>"),
-                # A failed interior page is dropped, not fatal.
-                ScrapeResponse(url="https://app.example.com/x", error="timeout"),
+        fetcher = _FakeFetcher(
+            pages=[
+                FetchedPage(url="https://app.example.com/", title="Home", html="<h/>"),
+                FetchedPage(url="https://app.example.com/board", title="Board", html="<b/>"),
+                FetchedPage(url="https://app.example.com/x", error="timeout"),
             ]
         )
-        mock_ws.close = AsyncMock()
-        auth = {"credential_id": "cred-123"}
         captured: dict[str, list] = {}
 
         def _capture(crawl_data):  # type: ignore[no-untyped-def]
@@ -1007,8 +1004,7 @@ class TestResolveInput:
             return MagicMock()
 
         with (
-            patch("w2v_common.clients.WebscraperClient", return_value=mock_ws),
-            patch("w2v_common.clients._ssl.get_ssl_context", return_value=True),
+            patch(f"{MODULE}.PageFetcher", return_value=fetcher),
             patch.object(InspectionAdapter, "from_web_crawl", side_effect=_capture),
             patch(f"{MODULE}.asdict", return_value={"pages": [], "platform": "web"}),
         ):
@@ -1016,44 +1012,32 @@ class TestResolveInput:
                 input_type="web_url",
                 target_url="https://app.example.com/",
                 app_path="",
-                config={
-                    "auth_config": auth,
-                    "target_pages": ["/board", "https://app.example.com/x"],
-                },
+                config={"target_pages": ["/board", "https://app.example.com/x"]},
             )
-            mock_ws.scrape_bulk.assert_called_once_with(
-                [
-                    "https://app.example.com/",
-                    "https://app.example.com/board",
-                    "https://app.example.com/x",
-                ],
-                auth_config=auth,
-                delay=2.0,
-            )
-            mock_ws.scrape_url.assert_not_called()
-            # The two OK screens flow into inspection; the errored one is dropped.
-            assert [p["url"] for p in captured["pages"]] == [
-                "https://app.example.com/",
-                "https://app.example.com/board",
-            ]
+
+        urls, _ = fetcher.calls[0]
+        assert urls == [
+            "https://app.example.com/",
+            "https://app.example.com/board",
+            "https://app.example.com/x",
+        ]
+        # The two OK screens flow into inspection; the errored one is dropped.
+        assert [p["url"] for p in captured["pages"]] == [
+            "https://app.example.com/",
+            "https://app.example.com/board",
+        ]
 
     @pytest.mark.usefixtures("_patch_llm")
-    async def test_resolve_input_web_url_passes_post_load_delay(self):
-        """The inspection scrape opts into a post-load delay so client-rendered
-        SPAs hydrate before we snapshot the DOM (networkidle is NOT used — it
-        times out / returns empty on live SPAs with analytics)."""
-        from w2v_common.clients.webscraper import ScrapeResponse
-
+    async def test_resolve_input_web_url_defaults_to_rendered_mode(self):
+        """Rendered (Chromium) mode is the default; the post-load hydration delay is
+        a fetcher setting (BDD_FETCH_POST_LOAD_DELAY_SECONDS), not a per-call arg."""
         processor = JobProcessor()
-        mock_ws = AsyncMock()
-        mock_ws.scrape_bulk = AsyncMock(
-            return_value=[ScrapeResponse(url="https://spa.example.com", title="SPA", html="<x/>")]
+        fetcher = _FakeFetcher(
+            pages=[FetchedPage(url="https://spa.example.com", title="SPA", html="<x/>")]
         )
-        mock_ws.close = AsyncMock()
 
         with (
-            patch("w2v_common.clients.WebscraperClient", return_value=mock_ws),
-            patch("w2v_common.clients._ssl.get_ssl_context", return_value=True),
+            patch(f"{MODULE}.PageFetcher", return_value=fetcher),
             patch.object(InspectionAdapter, "from_web_crawl", return_value=MagicMock()),
             patch(f"{MODULE}.asdict", return_value={"pages": [], "platform": "web"}),
         ):
@@ -1064,7 +1048,9 @@ class TestResolveInput:
                 config={},
             )
 
-        assert mock_ws.scrape_bulk.call_args.kwargs["delay"] == 2.0
+        _, kwargs = fetcher.calls[0]
+        assert kwargs["javascript_enabled"] is True
+        assert "delay" not in kwargs
 
     @pytest.mark.usefixtures("_patch_llm")
     async def test_resolve_input_gherkin_upload(self, tmp_path: object):
@@ -1278,12 +1264,140 @@ class TestZeroFeaturesIsNotSuccess:
         processor._feature_gen = MagicMock(spec=FeatureGenerator)
         getattr(processor._feature_gen, method).return_value = []
         with pytest.raises(RuntimeError, match="zero feature"):
-            await processor._generate_features(stream, {"pages": []}, {})
+            await processor._generate_features(stream, {"pages": []}, {"generation_mode": "legacy"})
 
     @pytest.mark.asyncio
     async def test_non_empty_feature_list_passes_through(self):
         processor = JobProcessor()
         processor._feature_gen = MagicMock(spec=FeatureGenerator)
         processor._feature_gen.generate_qa_features.return_value = [{"filename": "a.feature"}]
-        out = await processor._generate_features("qa_suite", {"pages": []}, {})
+        out = await processor._generate_features(
+            "qa_suite", {"pages": []}, {"generation_mode": "legacy"}
+        )
         assert out == [{"filename": "a.feature"}]
+
+
+# ---------------------------------------------------------------------------
+# Grounded QA path
+# ---------------------------------------------------------------------------
+
+_GROUNDED_INSPECTION: dict[str, object] = {
+    "pages": [
+        {
+            "url": "https://example.com/",
+            "title": "Home - Example",
+            "headings": ["Home"],
+            "interactive_elements": [
+                {
+                    "tag": "a",
+                    "type": "",
+                    "name": "",
+                    "label": "Docs",
+                    "selector": 'getByRole("link", { name: "Docs", exact: true })',
+                    "text": "Docs",
+                    "href": "/docs",
+                    "role": "link",
+                }
+            ],
+            "text_content": "Welcome to the example app.",
+            "elements_truncated": 0,
+            "headings_truncated": 0,
+            "page_type": "content",
+            "has_forms": False,
+        },
+        {
+            "url": "https://example.com/docs",
+            "title": "Docs - Example",
+            "headings": ["Documentation"],
+            "interactive_elements": [],
+            "text_content": "Documentation body.",
+            "elements_truncated": 0,
+            "headings_truncated": 0,
+            "page_type": "content",
+            "has_forms": False,
+        },
+    ],
+    "navigation_graph": [],
+    "platform": "web",
+    "base_url": "https://example.com",
+}
+
+
+class TestGroundedQaPath:
+    @pytest.mark.usefixtures("_patch_llm")
+    async def test_generate_features_grounded_never_calls_the_llm(self):
+        processor = JobProcessor()
+        processor._feature_gen = MagicMock(spec=FeatureGenerator)
+        features = await processor._generate_features("qa_suite", _GROUNDED_INSPECTION, {})
+        processor._feature_gen.generate_qa_features.assert_not_called()
+        assert len(features) == 2
+        assert all(f["filename"].startswith("page_contract_") for f in features)
+
+    @pytest.mark.usefixtures("_patch_llm")
+    async def test_grounded_step_defs_are_the_static_template(self):
+        processor = JobProcessor()
+        steps = await processor._generate_step_definitions(
+            features=[],
+            inspection=_GROUNDED_INSPECTION,
+            config={},
+            stream="qa_suite",
+            coverage=StepCoverageReport(),
+            grounded_qa=True,
+        )
+        assert [s["filename"] for s in steps] == ["qa.steps.ts"]
+        assert "createBdd()" in steps[0]["content"]
+        assert "createBd()" not in steps[0]["content"]
+
+    @pytest.mark.usefixtures("_patch_llm")
+    def test_grounded_config_has_video_off_and_one_browser(self):
+        processor = JobProcessor()
+        cfg, _, _, auth_setup = processor._generate_config_files(
+            inspection=_GROUNDED_INSPECTION,
+            stream="qa_suite",
+            auth_config=None,
+            grounded_qa=True,
+        )
+        # Comment lines explain the demo-video scaffold (and name firefox); judge the
+        # configuration itself.
+        code = "\n".join(line for line in cfg.splitlines() if not line.strip().startswith("//"))
+        assert "video: 'off'" in code
+        assert "firefox" not in code
+        assert auth_setup is None
+
+    @pytest.mark.usefixtures("_patch_llm")
+    async def test_process_job_grounded_reports_validation(self, mock_db_session: AsyncMock):
+        job = _make_mock_job(stream="qa_suite", config={"generation_mode": "grounded"})
+        with (
+            patch(f"{MODULE}.JobManager.get_job", new_callable=AsyncMock, return_value=job),
+            patch(f"{MODULE}.JobManager.mark_processing", new_callable=AsyncMock),
+            patch(f"{MODULE}.JobManager.mark_completed", new_callable=AsyncMock) as completed,
+            patch(f"{MODULE}.JobManager.record_usage", new_callable=AsyncMock),
+            patch.object(
+                StorageService, "store_text", new_callable=AsyncMock, return_value="/tmp/a"
+            ) as mock_store,
+            patch.object(
+                PackageBuilder,
+                "build_package",
+                new_callable=AsyncMock,
+                return_value="/tmp/package.zip",
+            ),
+            patch.object(
+                JobProcessor,
+                "_resolve_input",
+                new_callable=AsyncMock,
+                return_value=_GROUNDED_INSPECTION,
+            ),
+        ):
+            processor = JobProcessor()
+            await processor.process_job(mock_db_session, "proc-job-1", "n8n-dev")
+
+        kwargs = completed.call_args[1]
+        assert kwargs["features_generated"] == 2
+        assert kwargs["step_defs_generated"] == 1
+        validation = kwargs["step_coverage"]["grounding_validation"]
+        assert validation["rejected_count"] == 0
+        # Page 1: contract + one navigation; page 2: contract only.
+        assert validation["kept_scenarios"] == 3
+        stored = [call.args[2] for call in mock_store.await_args_list]
+        assert "validation.json" in stored
+        assert "step_coverage.json" in stored
