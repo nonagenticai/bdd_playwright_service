@@ -889,12 +889,13 @@ def test_page_from_scrape_derives_structure_from_html():
     assert empty["headings"] == []
 
 
-def test_page_from_snapshot_derives_structure_from_uploaded_html():
-    """A snapshot page yields the same inspection fields a crawl produced, and the
-    shapes that would silently degrade it are refused."""
-    from src.services.job_processor import _page_from_snapshot
+def test_snapshot_entry_page_derives_structure_from_uploaded_html():
+    """A snapshot entry yields the same inspection fields a crawl produced, and the
+    shapes that would silently degrade it are refused (``None``, never a page the
+    generator invents from)."""
+    from src.services.job_processor import _snapshot_entry_page
 
-    page = _page_from_snapshot(
+    page = _snapshot_entry_page(
         {
             "url": "http://127.0.0.1:8321/g/demo",
             "title": "Afspraak maken",
@@ -904,21 +905,20 @@ def test_page_from_snapshot_derives_structure_from_uploaded_html():
                 '<input id="email" name="email"></form>'
             ),
             "text": "Uw gegevens E-mailadres",
-        },
-        index=0,
+        }
     )
+    assert page is not None
     assert page["url"] == "http://127.0.0.1:8321/g/demo"
     assert page["headings"] == ["Uw gegevens"]
     assert page["has_forms"] is True
     assert page["text_content"] == "Uw gegevens E-mailadres"
     assert any(el["tag"] == "input" for el in page["interactive_elements"])
 
-    with pytest.raises(RuntimeError, match="has no 'url'"):
-        _page_from_snapshot({"html": "<h1>x</h1>"}, index=1)
-    with pytest.raises(RuntimeError, match="has no 'html'"):
-        _page_from_snapshot({"url": "http://x/"}, index=2)
-    with pytest.raises(RuntimeError, match="exceeds"):
-        _page_from_snapshot({"url": "http://x/", "html": "a" * 2_000_001}, index=3)
+    # Unusable entries are refused as None — the resolver turns "no usable pages"
+    # into a hard failure instead of an empty inspection.
+    assert _snapshot_entry_page({"html": "<h1>x</h1>"}) is None  # no url
+    assert _snapshot_entry_page({"url": "http://x/"}) is None  # no html
+    assert _snapshot_entry_page("not-a-dict") is None
 
 
 class TestResolveInput:
